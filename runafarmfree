@@ -1142,8 +1142,6 @@ UserInputService.InputBegan:Connect(function(i, p)
     if i.KeyCode == Enum.KeyCode.Delete then
         S.Unloaded = true
         pcall(function() gui:Destroy() end)
-        print("[RAF] unloaded")
     end
 end)
 
-print("[RAF] loaded. RightShift=menu, Delete=unload.")
