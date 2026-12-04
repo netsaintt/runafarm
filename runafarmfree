@@ -770,6 +770,11 @@ task.spawn(function()
                         local ok, piv = pcall(function() return field:GetPivot() end)
                         local ok2, cf, sz = pcall(function() return field:GetBoundingBox() end)
                         if ok and piv then
+                            -- Plant BEFORE walking so any empty rows get seeded
+                            -- while we're about to arrive. Fires selectSeed twice
+                            -- for reliability.
+                            plantField(field)
+                            plantField(field)
                             local hx = (ok2 and sz) and sz.X * 0.5 or 15
                             local hz = (ok2 and sz) and sz.Z * 0.5 or 15
                             local steps = 6
@@ -784,13 +789,12 @@ task.spawn(function()
                                     task.wait(0.12)
                                     stops = stops + 1
                                     pts = pts + 1
-                                    -- Every 10 points, check bag. If full, dump + resume.
                                     if pts % 10 == 0 and bagFull() then
                                         dumpOverflow()
                                     end
                                 end
                             end
-                            -- Between fields: drop load at Stand (overflow -> Storage server-side).
+                            -- Between fields: drop load at Stand first.
                             if dropPos then
                                 pcall(function()
                                     hrp.CFrame = CFrame.new(dropPos + Vector3.new(0, 3, 0))
@@ -799,7 +803,8 @@ task.spawn(function()
                                 pcall(function() Action:InvokeServer("emptyBasket") end)
                                 task.wait(0.15)
                             end
-                            -- REPLANT this field right after harvesting it.
+                            -- Plant AFTER harvesting so empty rows get re-seeded.
+                            plantField(field)
                             plantField(field)
                         end
                     end
