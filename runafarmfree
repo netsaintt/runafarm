@@ -1145,3 +1145,4 @@ UserInputService.InputBegan:Connect(function(i, p)
         pcall(function() gui:Destroy() end)
     end
 end)
+
