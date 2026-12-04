@@ -1,0 +1,1149 @@
+--[[
+    Run A Farm — Zero to Max autofarm.
+    One remote: ReplicatedStorage.RunAFarm.Remotes.Action:InvokeServer(action, ...)
+
+    Spams every money-making action on an interval. The server no-ops anything
+    you can't afford yet, so safe to fire-and-forget. Flip toggles in the UI.
+
+    RightShift = toggle menu.  Delete = unload.
+]]
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local LP = Players.LocalPlayer
+
+local Action = RS:WaitForChild("RunAFarm"):WaitForChild("Remotes"):WaitForChild("Action")
+
+-- Block all Robux product-purchase prompts by hooking the service.
+local MarketplaceService = game:GetService("MarketplaceService")
+pcall(function()
+    local mt = getrawmetatable(MarketplaceService)
+    local oldNC = mt.__namecall
+    setreadonly(mt, false)
+    mt.__namecall = newcclosure(function(self, ...)
+        local method = getnamecallmethod and getnamecallmethod() or ""
+        if method == "PromptProductPurchase" or method == "PromptGamePassPurchase" then
+            return  -- swallow all purchase prompts
+        end
+        return oldNC(self, ...)
+    end)
+    setreadonly(mt, true)
+end)
+
+-- ========= STATE =========
+local S = {
+    -- Loops (true = fire every Interval seconds)
+    UpgradeStand       = false,  -- triggers Robux prompt at higher tiers; off by default
+    UpgradeWorkers     = true,
+    HireWorker         = true,
+    BuySeeds           = true,
+    BuyChicken         = true,
+    BuyPenAnimal       = true,
+    BuyHive            = true,
+    ApiaryCollect      = true,
+    OrchardShake       = true,
+    EmptyBasket        = true,
+    ClaimQuest         = true,
+    ClaimDaily         = true,
+    RareHatch          = false,  -- disabled: server-side proximity trigger isn't scriptable here
+    UnlockCrop         = true,
+    FishCast           = false,
+    FishReel           = false,
+    PenMilk            = true,   -- milk goats / cows
+    PenDig             = true,   -- dig pigs
+
+    AutoZoneCycle      = false,   -- off by default; was TPing user away from coops
+
+    Interval           = 0.8,     -- seconds between each action fire
+    Unloaded           = false,
+}
+
+local LOG = "raf_autofarm.log"
+pcall(writefile, LOG, "")
+local logBuf = {}
+local function logLine(s)
+    table.insert(logBuf, os.date("%X") .. " " .. s)
+    if #logBuf > 30 then
+        local cur = ""
+        pcall(function() cur = readfile(LOG) end)
+        pcall(writefile, LOG, cur .. table.concat(logBuf, "\n") .. "\n")
+        logBuf = {}
+    end
+end
+task.spawn(function()
+    while not S.Unloaded do
+        task.wait(1.5)
+        if #logBuf > 0 then
+            local cur = ""
+            pcall(function() cur = readfile(LOG) end)
+            pcall(writefile, LOG, cur .. table.concat(logBuf, "\n") .. "\n")
+            logBuf = {}
+        end
+    end
+end)
+
+local function fire(action, ...)
+    local args = { ... }
+    local ok, res = pcall(function() return Action:InvokeServer(action, table.unpack(args)) end)
+    -- Serialize args compactly
+    local argStr = {}
+    for i, a in ipairs(args) do argStr[i] = tostring(a) end
+    local resStr = tostring(res):sub(1, 60)
+    logLine(string.format("%s(%s) -> ok=%s res=%s",
+        action, table.concat(argStr, ","), tostring(ok), resStr))
+end
+
+-- TP mutex so only one TP-based task runs at a time.
+_G.NetSaint_RAFTPLock = _G.NetSaint_RAFTPLock or { busy = false }
+local tpLock = _G.NetSaint_RAFTPLock
+local function acquireTP()
+    local waited = 0
+    while tpLock.busy do
+        task.wait(0.05)
+        waited = waited + 0.05
+        if waited > 10 then return false end
+    end
+    tpLock.busy = true
+    return true
+end
+local function releaseTP() tpLock.busy = false end
+
+-- ========= TELEPORT =========
+-- Server-side zone warps via actions. These actually teleport the character.
+local function warpHome()      fire("goHome") end
+local function warpHenHall()   fire("henHallEnter") end
+local function warpFeast()     fire("goFeast") end
+local function warpWeighoff()  fire("goWeighoff") end
+
+-- Direct HRP teleport helper to find+approach a named model in the workspace
+local function teleportTo(part)
+    if not part then return end
+    local c = LP.Character
+    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+    if hrp and part.Position then
+        pcall(function()
+            hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 0))
+        end)
+    end
+end
+
+-- Workspace scanner: find all named interactable parts/models
+local function findInteractable(nameMatch)
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Model") or d:IsA("BasePart") then
+            local n = d.Name:lower()
+            if n:find(nameMatch:lower()) then
+                return d:IsA("Model") and d.PrimaryPart or d
+            end
+        end
+    end
+    return nil
+end
+
+-- State.myPlot() reads workspace.Plots, finds child where attribute OwnerId == UserId
+local function findMyPlot()
+    local Plots = workspace:FindFirstChild("Plots")
+    if not Plots then return nil end
+    for _, child in ipairs(Plots:GetChildren()) do
+        if child:GetAttribute("OwnerId") == LP.UserId then
+            return child
+        end
+    end
+    return nil
+end
+
+-- ========= LOOPS =========
+local function makeLoop(key, fn)
+    task.spawn(function()
+        while not S.Unloaded do
+            if S[key] then
+                local ok, err = pcall(fn)
+                if not ok then
+                    logLine("[loop-err:" .. key .. "] " .. tostring(err))
+                end
+            end
+            task.wait(S.Interval)
+        end
+    end)
+end
+
+makeLoop("UpgradeStand",   function() fire("upgradeStand", "price") end)
+makeLoop("UpgradeWorkers", function() fire("upgradeWorkers") end)
+makeLoop("HireWorker",     function() fire("hireWorker") end)
+-- Seed catalog from ReplicatedStorage.RunAFarm.Config.Crops (ordered by progression)
+local SEED_LIST = { "wheat", "carrot", "corn", "potato", "pumpkin",
+                    "strawberry", "tomato", "watermelon", "pineapple", "dragonfruit" }
+S.SelectedSeed = S.SelectedSeed or "wheat"
+S.AutoSelectSeed = true  -- also call selectSeed(id) to set the planting seed
+
+local _lastSeedBuy = 0
+local _lastSelectSeed = 0
+makeLoop("BuySeeds",       function()
+    local now = os.clock()
+    if S.AutoSelectSeed and now - _lastSelectSeed > 10 then
+        _lastSelectSeed = now
+        fire("selectSeed", S.SelectedSeed)
+    end
+    -- Only buy when we actually need seeds: all planted fields are empty.
+    -- Scan the plot's Fields folder — if any field has an active crop, skip buy.
+    if now - _lastSeedBuy < 20 then return end
+    local plot = findMyPlot()
+    local fields = plot and plot:FindFirstChild("Fields")
+    if not fields then return end
+    local anyPlanted = false
+    local anyEmpty = false
+    for _, f in ipairs(fields:GetChildren()) do
+        local planted = f:GetAttribute("Seed") ~= nil or f:GetAttribute("Crop") ~= nil
+        if not planted then
+            for _, d in ipairs(f:GetChildren()) do
+                if d:IsA("Model") then planted = true; break end
+            end
+        end
+        if planted then anyPlanted = true else anyEmpty = true end
+    end
+    -- Only buy when ALL fields are empty — meaning we actually have nothing
+    -- planted and are out of stock. Buys ONE seed at a time.
+    if anyEmpty and not anyPlanted then
+        _lastSeedBuy = now
+        fire("buySeeds", S.SelectedSeed, 1)
+    end
+end)
+makeLoop("BuyChicken",     function()
+    for i = 1, 10 do fire("buyChicken", i) end
+end)
+makeLoop("BuyPenAnimal",   function()
+    for i = 1, 10 do fire("buyPenAnimal", i) end
+end)
+makeLoop("BuyHive",        function() fire("buyHive") end)
+makeLoop("ApiaryCollect",  function() fire("apiaryCollect") end)
+makeLoop("OrchardShake",   function() fire("orchardShake") end)
+local _lastEmpty = 0
+makeLoop("EmptyBasket",    function()
+    -- Rate-limit: once every 6s so we don't hog the TP lock from egg walker.
+    if os.clock() - _lastEmpty < 6 then return end
+    _lastEmpty = os.clock()
+    logLine("[empty] loop tick BEGIN")
+    -- Server rejects emptyBasket unless player is at the market stand.
+    local plot = findMyPlot()
+    local farmyard = plot and plot:FindFirstChild("Farmyard")
+    local stand = farmyard and farmyard:FindFirstChild("Stand")
+    if not stand then
+        logLine("[empty] NO Stand under plot.Farmyard (farmyard=" .. tostring(farmyard ~= nil) .. ")")
+        fire("emptyBasket")
+        return
+    end
+    local pos
+    local restock = stand:FindFirstChild("RestockMat", true)
+                 or stand:FindFirstChild("StockZone", true)
+                 or stand:FindFirstChild("RestockPad", true)
+                 or stand:FindFirstChild("Restock", true)
+    if restock then
+        if restock:IsA("BasePart") then pos = restock.Position end
+    end
+    if not pos then
+        local ok, piv = pcall(function() return stand:GetPivot() end)
+        if ok and piv then pos = piv.Position end
+    end
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not pos or not hrp then
+        logLine("[empty] no pos/hrp (pos=" .. tostring(pos ~= nil) .. " hrp=" .. tostring(hrp ~= nil) .. ")")
+        fire("emptyBasket")
+        return
+    end
+    if not acquireTP() then return end
+    local home = hrp.CFrame
+    pcall(function() hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+    task.wait(0.3)
+    local ok2, res = pcall(function() return Action:InvokeServer("emptyBasket") end)
+    logLine(string.format("[empty] at stand pos=(%.0f,%.0f,%.0f) ok=%s res=%s",
+        pos.X, pos.Y, pos.Z, tostring(ok2), tostring(res)))
+    task.wait(0.15)
+    pcall(function() hrp.CFrame = home end)
+    releaseTP()
+end)
+makeLoop("ClaimDaily",     function() fire("claimDaily") end)
+makeLoop("RareHatch",      function()
+    local plot = findMyPlot()
+    if not plot then return end
+    local farmyard = plot:FindFirstChild("Farmyard")
+    local incubator = farmyard and farmyard:FindFirstChild("Incubator")
+    if not incubator then return end
+    -- Only fire when there's a rare egg waiting AND we're not mid-hatch.
+    if (incubator:GetAttribute("Eggs") or 0) <= 0 then return end
+    if incubator:GetAttribute("Hatching") then return end
+    -- TP to the PromptPill attachment position (the incubator's UI anchor).
+    local pill
+    for _, d in ipairs(incubator:GetDescendants()) do
+        if d:IsA("Attachment") and d.Name == "PromptPill" then pill = d; break end
+    end
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    -- Use the lowest BasePart in the incubator as "ground", then line up X/Z
+    -- with the PromptPill attachment if present.
+    local lowestY, lowest
+    for _, c in ipairs(incubator:GetDescendants()) do
+        if c:IsA("BasePart") and (not lowestY or c.Position.Y < lowestY) then
+            lowestY = c.Position.Y; lowest = c
+        end
+    end
+    if not lowest then return end
+    local targetPos = lowest.Position
+    if pill then
+        local pw = pill.WorldPosition
+        targetPos = Vector3.new(pw.X, lowest.Position.Y, pw.Z)
+    end
+    if not acquireTP() then return end
+    local home = hrp.CFrame
+    -- TP onto the incubator pad and DWELL so the server's proximity/touch
+    -- detection fires. No remote call — hatch is triggered server-side on
+    -- proximity.
+    pcall(function() hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0)) end)
+    task.wait(1.5)
+    -- Small jiggle to trigger Touched events if needed.
+    for _ = 1, 3 do
+        pcall(function() hrp.CFrame = CFrame.new(targetPos + Vector3.new(0.1, 3, 0.1)) end)
+        task.wait(0.4)
+        pcall(function() hrp.CFrame = CFrame.new(targetPos + Vector3.new(-0.1, 3, -0.1)) end)
+        task.wait(0.4)
+    end
+    -- Still fire the remote as a safety net.
+    fire("rareHatch", true)
+    task.wait(0.3)
+    pcall(function() hrp.CFrame = home end)
+    releaseTP()
+end)
+makeLoop("UnlockCrop",     function()
+    -- Limit to low tiers; higher tiers are Robux-only and trigger the prompt
+    for i = 1, 10 do fire("unlockCrop", i) end
+end)
+makeLoop("ClaimQuest",     function()
+    for i = 1, 20 do fire("claimQuest", i) end
+end)
+
+-- TP user to a target BasePart/Model, fire an action, TP back. Uses mutex.
+local function fireAt(target, action, ...)
+    local pos
+    if typeof(target) == "Instance" then
+        if target:IsA("BasePart") then pos = target.Position
+        elseif target:IsA("Model") then
+            local ok, piv = pcall(function() return target:GetPivot() end)
+            if ok then pos = piv.Position end
+        end
+    elseif typeof(target) == "Vector3" then
+        pos = target
+    end
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not pos or not hrp then
+        fire(action, ...)
+        return
+    end
+    if not acquireTP() then fire(action, ...); return end
+    local home = hrp.CFrame
+    pcall(function() hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+    task.wait(0.25)
+    fire(action, ...)
+    task.wait(0.1)
+    pcall(function() hrp.CFrame = home end)
+    releaseTP()
+end
+
+-- Pens are under plot.Pens (per Pens.luau config). Each pen is a Model named Pen1..PenN.
+makeLoop("PenMilk", function()
+    logLine("[milk] loop tick BEGIN")
+    -- GoatPen holds goats/cows. TP there, fire penMilk(1)..(N).
+    local plot = findMyPlot()
+    local pens = plot and plot:FindFirstChild("Pens")
+    local goat = pens and pens:FindFirstChild("GoatPen")
+    if goat then
+        fireAt(goat, "penMilk", 1)
+    else
+        fire("penMilk", 1)
+    end
+end)
+makeLoop("PenDig", function()
+    -- PigPen holds pigs. TP there, fire penDig(1)..(N).
+    local plot = findMyPlot()
+    local pens = plot and plot:FindFirstChild("Pens")
+    local pig = pens and pens:FindFirstChild("PigPen")
+    if pig then
+        fireAt(pig, "penDig", 1)
+    else
+        fire("penDig", 1)
+    end
+end)
+
+-- Fishing cycle: cast then reel after delay
+task.spawn(function()
+    while not S.Unloaded do
+        if S.FishCast then
+            fire("fishCast")
+            task.wait(2.0)
+            if S.FishReel then fire("fishReel") end
+            task.wait(0.5)
+        else
+            task.wait(1)
+        end
+    end
+end)
+
+-- Pad hunter: all upgrade/unlock pads trigger via .Touched. TP character
+-- onto every affordable pad (green) in your plot, pause briefly, repeat.
+-- Returns to original position after each sweep so you can stay at coops.
+S.AutoWalkPads = true
+
+task.spawn(function()
+    task.wait(2)
+    while not S.Unloaded do
+        if S.AutoWalkPads then
+            local plot = findMyPlot()
+            if not plot then
+                logLine("[pad-hunter] no plot (checked workspace.Plots for OwnerId=" .. tostring(LP.UserId) .. ")")
+                local Plots = workspace:FindFirstChild("Plots")
+                if Plots then
+                    local count = 0
+                    for _, p in ipairs(Plots:GetChildren()) do
+                        count = count + 1
+                        logLine(string.format("  plot %s OwnerId=%s", p.Name, tostring(p:GetAttribute("OwnerId"))))
+                        if count >= 6 then break end
+                    end
+                end
+            else
+                local padsFolder = plot:FindFirstChild("Pads")
+                if not padsFolder then
+                    logLine("[pad-hunter] plot found but no Pads folder (plot name: " .. plot.Name .. ")")
+                else
+                    local totalPads, greenPads, visited = 0, 0, 0
+                    local char = LP.Character
+                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        if not acquireTP() then return end
+                        local home = hrp.CFrame
+                        -- Game's own color: Green=rgb(72,196,96), Red=rgb(196,72,64)
+                        for _, pad in ipairs(padsFolder:GetChildren()) do
+                            if not S.AutoWalkPads or S.Unloaded then break end
+                            totalPads = totalPads + 1
+                            local top = pad:FindFirstChild("Top")
+                            if top and top:IsA("BasePart") then
+                                local c = top.Color
+                                -- Green: G is dominant, R is lowish.
+                                local isGreen = (c.G > c.R) and (c.G > 0.5)
+                                if isGreen then
+                                    greenPads = greenPads + 1
+                                    pcall(function()
+                                        hrp.CFrame = CFrame.new(top.Position + Vector3.new(0, 3, 0))
+                                    end)
+                                    task.wait(0.35)
+                                    visited = visited + 1
+                                end
+                            end
+                        end
+                        pcall(function() hrp.CFrame = home end)
+                        releaseTP()
+                        logLine(string.format("[pad-hunter] sweep: total=%d green=%d visited=%d",
+                            totalPads, greenPads, visited))
+                    else
+                        logLine("[pad-hunter] no HRP")
+                    end
+                end
+            end
+        end
+        task.wait(4)
+    end
+end)
+
+-- Auto-dismiss nuisance UI windows (rare egg guide, rare hen found, tips).
+task.spawn(function()
+    local pg = LP:WaitForChild("PlayerGui", 10)
+    if not pg then return end
+    local function sweep(root)
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("GuiObject") then
+                local n = d.Name
+                local lc = n:lower()
+                if n == "RareEggGuide" or n == "RareHenFound"
+                   or n:find("^RareEgg") or n:find("^RareHen")
+                   or lc:find("rare") and (lc:find("hen") or lc:find("egg") or lc:find("discovery")) then
+                    pcall(function() d.Visible = false end)
+                    pcall(function() d:Destroy() end)
+                end
+            end
+            -- Also kill rare-egg window by title text content
+            if d:IsA("TextLabel") then
+                local t = (d.Text or ""):upper()
+                if t == "RARE HEN" or t == "RARE EGG FOUND" or t == "RARE HEN FOUND" then
+                    local win = d
+                    for _ = 1, 8 do
+                        if win and win.Parent then win = win.Parent end
+                        if win and (win:IsA("Frame") or win:IsA("ScreenGui")) then
+                            pcall(function() win.Visible = false end)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    while not S.Unloaded do
+        sweep(pg)
+        task.wait(1)
+    end
+end)
+
+-- Zone rotator: cycles the player through each major zone so position-gated
+-- actions fire more often. ~20s per zone.
+task.spawn(function()
+    local zones = { warpHome, warpHenHall, warpFeast, warpHome }  -- extra home visit
+    local idx = 1
+    while not S.Unloaded do
+        if S.AutoZoneCycle then
+            pcall(zones[idx])
+            idx = (idx % #zones) + 1
+        end
+        task.wait(20)
+    end
+end)
+
+-- Dismiss cosmetic intros only. tutorialSkip triggers a Robux prompt, so
+-- we skip it — rely on tutorialSeen instead.
+task.delay(1, function()
+    for _, intro in ipairs({ "tutorialSeen", "feastIntroSeen",
+        "weighoffIntroSeen", "seenGuide" }) do
+        fire(intro)
+    end
+end)
+
+-- ========== PROXIMITY PROMPT AUTOFIRE ==========
+-- Most "collect this" / "claim reward" / "harvest crop" interactions aren't
+-- plain remote calls. They're ProximityPrompts (walk up + hold E). Potassium
+-- can fire them directly with fireproximityprompt(). We scan the workspace
+-- every few seconds and fire every prompt we find, logging what we hit.
+S.AutoCollectEggs    = true
+S.AutoClaimRewards   = true
+S.AutoHarvestCrops   = true
+S.AutoSellStand      = true
+S.AutoFireAllPrompts = false   -- aggressive: fires EVERY prompt in workspace
+
+local function matchesAny(s, needles)
+    s = s:lower()
+    for _, n in ipairs(needles) do
+        if s:find(n) then return true end
+    end
+    return false
+end
+
+local eggNeedles     = { "collect eggs", "collect egg" }   -- exact phrase only
+local rewardNeedles  = { "claim reward", "claim quest" }   -- exact phrase only
+local harvestNeedles = { "plant seeds", "plant seed" }     -- repurposed: now plants
+local sellNeedles    = { "empty basket", "deposit", "sell basket", "bring back" }
+-- Blacklist: skip anything matching these (Robux/premium/junk/wrong actions)
+local blacklist      = {
+    "famous", "robux", "buy robux", "premium", "skip", "gamepass", "vip",
+    "view", "browse",                              -- vehicles / shop viewers
+    "harvest feast", "deliver",                    -- delivery missions (wrong action)
+    "pickup truck", "cargo van", "box truck", "semi truck", "tractor", "harvester",
+    "farm car", "farm motors", "golden harvester",
+}
+
+local proximityStats = { eggs = 0, rewards = 0, harvest = 0, sell = 0, misc = 0 }
+task.spawn(function()
+    while not S.Unloaded do
+        if S.AutoCollectEggs or S.AutoClaimRewards or S.AutoHarvestCrops
+           or S.AutoSellStand or S.AutoFireAllPrompts then
+            local count = 0
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and d.Enabled then
+                    local label = (d.ActionText or "") .. " " .. (d.ObjectText or "") .. " " .. (d.Name or "")
+                    if matchesAny(label, blacklist) then
+                        -- skip Robux / premium prompts
+                    else
+                    local hit = false
+                    if S.AutoFireAllPrompts then
+                        hit = true
+                        proximityStats.misc = proximityStats.misc + 1
+                    elseif S.AutoCollectEggs and matchesAny(label, eggNeedles) then
+                        hit = true; proximityStats.eggs = proximityStats.eggs + 1
+                    elseif S.AutoClaimRewards and matchesAny(label, rewardNeedles) then
+                        hit = true; proximityStats.rewards = proximityStats.rewards + 1
+                    elseif S.AutoHarvestCrops and matchesAny(label, harvestNeedles) then
+                        hit = true; proximityStats.harvest = proximityStats.harvest + 1
+                    elseif S.AutoSellStand and matchesAny(label, sellNeedles) then
+                        hit = true; proximityStats.sell = proximityStats.sell + 1
+                    end
+                    if hit then
+                        local ok, err = pcall(function() fireproximityprompt(d) end)
+                        if not ok then
+                            logLine("prompt-fire FAIL: " .. tostring(err))
+                        else
+                            count = count + 1
+                        end
+                    end
+                    end  -- blacklist else
+                end
+            end
+            if count > 0 then
+                logLine(string.format("[proximity] fired %d prompts  totals: eggs=%d rewards=%d harvest=%d sell=%d misc=%d",
+                    count, proximityStats.eggs, proximityStats.rewards,
+                    proximityStats.harvest, proximityStats.sell, proximityStats.misc))
+            end
+        end
+        task.wait(3.0)
+    end
+end)
+
+-- ========== DIAGNOSTIC LOG ==========
+-- Every 15 s, snapshot money + nearby prompt labels so we can see what's
+-- available but we're missing.
+task.spawn(function()
+    task.wait(5)
+    while not S.Unloaded do
+        local labels = {}
+        local seen = {}
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local k = (d.ActionText or "") .. "|" .. (d.ObjectText or "")
+                if not seen[k] then
+                    seen[k] = true
+                    table.insert(labels, k)
+                end
+            end
+        end
+        logLine("[snap] prompts in world: " .. tostring(#labels))
+        for i = 1, math.min(#labels, 15) do
+            logLine("    prompt: " .. labels[i])
+        end
+        task.wait(15)
+    end
+end)
+
+-- =========== EGG-TILE HUNTER ===========
+-- Eggs are picked up by walking onto a tile under each coop. No prompt, no
+-- remote — pure proximity. We TP through each coop every 3s, pause, TP back.
+S.AutoCollectEggsWalk = true
+S.AutoHarvestFields = true
+S.AutoSellCrops = false   -- off: eggs/crops go to Stand first via EmptyBasket
+
+task.spawn(function()
+    task.wait(3)
+    while not S.Unloaded do
+        if S.AutoCollectEggsWalk then
+            local plot = findMyPlot()
+            local farmyard = plot and plot:FindFirstChild("Farmyard")
+            local coops = farmyard and farmyard:FindFirstChild("Coops")
+            if coops then
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    if not acquireTP() then return end
+                    local home = hrp.CFrame
+                    local stops = 0
+                    for _, coop in ipairs(coops:GetChildren()) do
+                        if not S.AutoCollectEggsWalk or S.Unloaded then break end
+                        if coop:GetAttribute("Owned") then
+                            -- Nest attachment position is the egg laying point.
+                            local nest = coop:FindFirstChild("Nest", true)
+                            local target
+                            if nest then
+                                target = nest:FindFirstChildWhichIsA("Attachment")
+                            end
+                            local pos
+                            if target then
+                                pos = target.WorldPosition
+                            elseif nest and nest:IsA("BasePart") then
+                                pos = nest.Position
+                            else
+                                local ok, piv = pcall(function() return coop:GetPivot() end)
+                                if ok and piv then pos = piv.Position end
+                            end
+                            if pos then
+                                pcall(function()
+                                    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+                                end)
+                                task.wait(0.4)
+                                stops = stops + 1
+                            end
+                        end
+                    end
+                    pcall(function() hrp.CFrame = home end)
+                    releaseTP()
+                    logLine(string.format("[egg-walk] stops=%d", stops))
+                end
+            else
+                logLine("[egg-walk] no plot.Farmyard.Coops")
+            end
+        end
+        task.wait(4)
+    end
+end)
+
+-- Field walker: TPs through every Field model so ripe crops get harvested on touch.
+task.spawn(function()
+    task.wait(4)
+    while not S.Unloaded do
+        if S.AutoHarvestFields then
+            local plot = findMyPlot()
+            local fields = plot and plot:FindFirstChild("Fields")
+            if fields then
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    if not acquireTP() then return end
+                    local home = hrp.CFrame
+                    local stops = 0
+                    -- Resolve Stand.RestockMat for the drop point.
+                    local farmyard2 = plot:FindFirstChild("Farmyard")
+                    local stand2 = farmyard2 and farmyard2:FindFirstChild("Stand")
+                    local dropPos
+                    if stand2 then
+                        local mat = stand2:FindFirstChild("RestockMat", true)
+                                 or stand2:FindFirstChild("StockZone", true)
+                        if mat and mat:IsA("BasePart") then dropPos = mat.Position end
+                    end
+                    -- Helper: TP to field's sign and fire selectSeed for that field.
+                    local function plantField(fld)
+                        local sign = fld:FindFirstChild("Sign", true)
+                                  or fld:FindFirstChild("FrontSign", true)
+                                  or fld:FindFirstChild("PlantSign", true)
+                                  or fld:FindFirstChild("SelectSign", true)
+                        local p
+                        if sign and sign:IsA("BasePart") then
+                            p = sign.Position
+                        elseif sign and sign:IsA("Model") then
+                            local okp, pv = pcall(function() return sign:GetPivot() end)
+                            if okp and pv then p = pv.Position end
+                        end
+                        if not p then
+                            local okp, pv = pcall(function() return fld:GetPivot() end)
+                            if okp and pv then p = pv.Position end
+                        end
+                        if not p then return end
+                        pcall(function()
+                            hrp.CFrame = CFrame.new(p + Vector3.new(0, 3, 0))
+                        end)
+                        task.wait(0.2)
+                        pcall(function() Action:InvokeServer("selectSeed", S.SelectedSeed) end)
+                        task.wait(0.1)
+                    end
+                    -- PRE-DROP: dump whatever is already in the basket (eggs from
+                    -- the egg-walker) BEFORE starting a fresh harvest sweep.
+                    if dropPos then
+                        pcall(function()
+                            hrp.CFrame = CFrame.new(dropPos + Vector3.new(0, 3, 0))
+                        end)
+                        task.wait(0.4)
+                        pcall(function() Action:InvokeServer("emptyBasket") end)
+                        task.wait(0.15)
+                    end
+                    -- Log attributes of first field once per sweep so we can
+                    -- identify the right ownership flag.
+                    -- Resolve Storage.DropOff for overflow dumps when bag is full.
+                    local storage = plot:FindFirstChild("Storage")
+                    local storageDrop = storage and storage:FindFirstChild("DropOff")
+                    local storagePos
+                    if storageDrop then
+                        local okp, dp = pcall(function() return storageDrop:GetPivot() end)
+                        if okp and dp then storagePos = dp.Position end
+                    end
+                    local function bagFull()
+                        local char = LP.Character
+                        local cur = char and char:GetAttribute("CarryCrops") or 0
+                        local cap = char and (char:GetAttribute("CarryCap")
+                                       or char:GetAttribute("CarryMax")) or 0
+                        if cap > 0 then return cur >= cap end
+                        return cur >= 100   -- fallback cap guess
+                    end
+                    local function dumpOverflow()
+                        local target = storagePos or dropPos
+                        if not target then return end
+                        pcall(function()
+                            hrp.CFrame = CFrame.new(target + Vector3.new(0, 3, 0))
+                        end)
+                        task.wait(0.35)
+                        pcall(function() Action:InvokeServer("emptyBasket") end)
+                        task.wait(0.15)
+                    end
+                    for _, field in ipairs(fields:GetChildren()) do
+                        if not S.AutoHarvestFields or S.Unloaded then break end
+                        local ok, piv = pcall(function() return field:GetPivot() end)
+                        local ok2, cf, sz = pcall(function() return field:GetBoundingBox() end)
+                        if ok and piv then
+                            local hx = (ok2 and sz) and sz.X * 0.5 or 15
+                            local hz = (ok2 and sz) and sz.Z * 0.5 or 15
+                            local steps = 6
+                            local pts = 0
+                            for i = -steps, steps, 1 do
+                                for j = -steps, steps, 1 do
+                                    if not S.AutoHarvestFields or S.Unloaded then break end
+                                    pcall(function()
+                                        hrp.CFrame = CFrame.new(piv.Position
+                                            + Vector3.new(i / steps * hx, 3, j / steps * hz))
+                                    end)
+                                    task.wait(0.12)
+                                    stops = stops + 1
+                                    pts = pts + 1
+                                    -- Every 10 points, check bag. If full, dump + resume.
+                                    if pts % 10 == 0 and bagFull() then
+                                        dumpOverflow()
+                                    end
+                                end
+                            end
+                            -- Between fields: drop load at Stand (overflow -> Storage server-side).
+                            if dropPos then
+                                pcall(function()
+                                    hrp.CFrame = CFrame.new(dropPos + Vector3.new(0, 3, 0))
+                                end)
+                                task.wait(0.35)
+                                pcall(function() Action:InvokeServer("emptyBasket") end)
+                                task.wait(0.15)
+                            end
+                            -- REPLANT this field right after harvesting it.
+                            plantField(field)
+                        end
+                    end
+                    pcall(function() hrp.CFrame = home end)
+                    releaseTP()
+                    logLine("[field-walk] stops=" .. stops)
+                end
+            end
+        end
+        task.wait(6)
+    end
+end)
+
+-- Crop seller: TP to Storage.DropOff and fire emptyBasket.
+task.spawn(function()
+    task.wait(5)
+    while not S.Unloaded do
+        if S.AutoSellCrops then
+            local plot = findMyPlot()
+            local storage = plot and plot:FindFirstChild("Storage")
+            local drop = storage and storage:FindFirstChild("DropOff")
+            if drop then
+                local pos
+                local ok, piv = pcall(function() return drop:GetPivot() end)
+                if ok and piv then pos = piv.Position end
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if pos and hrp then
+                    if not acquireTP() then return end
+                    local home = hrp.CFrame
+                    pcall(function() hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+                    task.wait(0.4)
+                    local ok2, res = pcall(function() return Action:InvokeServer("emptyBasket") end)
+                    logLine(string.format("[sell-crop] at dropoff ok=%s res=%s",
+                        tostring(ok2), tostring(res)))
+                    task.wait(0.15)
+                    pcall(function() hrp.CFrame = home end)
+                    releaseTP()
+                end
+            end
+        end
+        task.wait(5)
+    end
+end)
+
+-- Startup state dump so we can see which toggles are actually ON.
+task.delay(2, function()
+    local on, off = {}, {}
+    for k, v in pairs(S) do
+        if type(v) == "boolean" and k ~= "Unloaded" then
+            if v then table.insert(on, k) else table.insert(off, k) end
+        end
+    end
+    table.sort(on); table.sort(off)
+    logLine("[state] ON  = " .. table.concat(on, ", "))
+    logLine("[state] OFF = " .. table.concat(off, ", "))
+end)
+
+-- Force-enable the critical toggles for actual money loop.
+for _, k in ipairs({ "EmptyBasket", "PenMilk", "PenDig",
+                    "AutoCollectEggsWalk", "AutoWalkPads",
+                    "AutoHarvestFields" }) do
+    S[k] = true
+end
+
+-- One-shot: dump incubator structure.
+task.delay(7, function()
+    local plot = findMyPlot()
+    local inc = plot and plot:FindFirstChild("Farmyard")
+    inc = inc and inc:FindFirstChild("Incubator")
+    if not inc then logLine("[inc-dump] no incubator"); return end
+    logLine("[inc-dump] Incubator = " .. inc:GetFullName())
+    local n = 0
+    for _, c in ipairs(inc:GetDescendants()) do
+        if c:IsA("BasePart") or c:IsA("ProximityPrompt") then
+            n = n + 1
+            if n <= 20 then
+                local sz = c:IsA("BasePart") and tostring(c.Size) or "prompt"
+                logLine("  " .. c.ClassName .. " " .. c.Name .. "  " .. sz
+                    .. "  " .. (c:IsA("BasePart") and tostring(c.Position) or ""))
+            end
+        end
+    end
+    logLine("[inc-dump] total=" .. n)
+end)
+
+-- One-shot: dump every BasePart in the Stand model.
+task.delay(7, function()
+    local plot = findMyPlot()
+    local stand = plot and plot:FindFirstChild("Farmyard")
+    stand = stand and stand:FindFirstChild("Stand")
+    if not stand then logLine("[stand-dump] no Stand"); return end
+    logLine("[stand-dump] Stand = " .. stand:GetFullName())
+    local n = 0
+    for _, c in ipairs(stand:GetDescendants()) do
+        if c:IsA("BasePart") then
+            n = n + 1
+            if n <= 30 then
+                logLine("  " .. c.Name .. "  size=" .. tostring(c.Size) .. "  pos=" .. tostring(c.Position))
+            end
+        end
+    end
+    logLine("[stand-dump] total BaseParts=" .. n)
+end)
+
+-- Deep plot structure dump so we can find pens/stand/incubator paths.
+task.delay(5, function()
+    local plot = findMyPlot()
+    if not plot then logLine("[plot-dump] no plot"); return end
+    logLine("[plot-dump] plot = " .. plot:GetFullName())
+    for _, top in ipairs(plot:GetChildren()) do
+        logLine("  / " .. top.ClassName .. " " .. top.Name)
+        if top:IsA("Folder") or top:IsA("Model") then
+            local n = 0
+            for _, mid in ipairs(top:GetChildren()) do
+                n = n + 1
+                if n > 6 then logLine("    ... (" .. (#top:GetChildren() - 6) .. " more)"); break end
+                logLine("    / " .. mid.ClassName .. " " .. mid.Name)
+            end
+        end
+    end
+end)
+
+-- ========= UI =========
+local gui = Instance.new("ScreenGui")
+gui.Name = "NetSaint_RAF"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+local okH, hui = pcall(function() return gethui and gethui() end)
+gui.Parent = (okH and hui) or game:GetService("CoreGui") or LP:WaitForChild("PlayerGui")
+
+local main = Instance.new("Frame")
+main.Size = UDim2.new(0, 280, 0, 520)
+main.Position = UDim2.new(0, 60, 0, 120)
+main.BackgroundColor3 = Color3.fromRGB(13, 13, 17)
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
+Instance.new("UIStroke", main).Color = Color3.fromRGB(34, 34, 42)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 0, 32)
+title.Position = UDim2.new(0, 14, 0, 6)
+title.BackgroundTransparency = 1
+title.Text = "NetSaint Farm"
+title.TextColor3 = Color3.fromRGB(167, 139, 250)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 16
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = main
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 24, 0, 24)
+closeBtn.Position = UDim2.new(1, -32, 0, 6)
+closeBtn.BackgroundColor3 = Color3.fromRGB(21, 21, 27)
+closeBtn.Text = "x"
+closeBtn.TextColor3 = Color3.fromRGB(255, 90, 90)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 14
+closeBtn.BorderSizePixel = 0
+closeBtn.AutoButtonColor = false
+closeBtn.Parent = main
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+closeBtn.MouseButton1Click:Connect(function() main.Visible = not main.Visible end)
+
+-- drag
+do
+    local dragging, s0, p0
+    title.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true; s0 = i.Position; p0 = main.Position
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+    UserInputService.InputChanged:Connect(function(i)
+        if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+            local d = i.Position - s0
+            main.Position = UDim2.new(p0.X.Scale, p0.X.Offset + d.X, p0.Y.Scale, p0.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, -16, 1, -48)
+scroll.Position = UDim2.new(0, 8, 0, 42)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 3
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.Parent = main
+local layout = Instance.new("UIListLayout"); layout.Padding = UDim.new(0, 4); layout.Parent = scroll
+
+local function makeToggle(label, key)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -8, 0, 30)
+    row.BackgroundColor3 = Color3.fromRGB(21, 21, 27)
+    row.BorderSizePixel = 0
+    row.Parent = scroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Position = UDim2.new(0, 10, 0, 0)
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = Color3.fromRGB(220, 220, 230)
+    lbl.Text = label
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+    local sw = Instance.new("Frame")
+    sw.Size = UDim2.new(0, 36, 0, 20)
+    sw.Position = UDim2.new(1, -46, 0.5, -10)
+    sw.BorderSizePixel = 0
+    sw.Parent = row
+    Instance.new("UICorner", sw).CornerRadius = UDim.new(1, 0)
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 14, 0, 14)
+    knob.BorderSizePixel = 0
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.Parent = sw
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+    local function refresh()
+        local on = S[key]
+        sw.BackgroundColor3 = on and Color3.fromRGB(167, 139, 250) or Color3.fromRGB(26, 26, 34)
+        knob.Position = on and UDim2.new(0, 19, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+    end
+    refresh()
+    local click = Instance.new("TextButton")
+    click.Size = UDim2.new(1, 0, 1, 0)
+    click.BackgroundTransparency = 1
+    click.Text = ""
+    click.Parent = row
+    click.MouseButton1Click:Connect(function() S[key] = not S[key]; refresh() end)
+end
+
+-- Master row
+do
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, -8, 0, 32)
+    row.BackgroundColor3 = Color3.fromRGB(167, 139, 250)
+    row.BorderSizePixel = 0
+    row.Text = "ENABLE ALL"
+    row.TextColor3 = Color3.fromRGB(13, 13, 17)
+    row.Font = Enum.Font.GothamBold
+    row.TextSize = 12
+    row.AutoButtonColor = false
+    row.Parent = scroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+    row.MouseButton1Click:Connect(function()
+        for k, v in pairs(S) do
+            if type(v) == "boolean" and k ~= "Unloaded" then S[k] = true end
+        end
+        -- Rebuild all toggle visuals by re-firing
+        for _, c in ipairs(scroll:GetChildren()) do
+            if c:IsA("Frame") then
+                local cb = c:FindFirstChildWhichIsA("TextButton")
+                if cb then cb.MouseButton1Click:Fire() cb.MouseButton1Click:Fire() end
+            end
+        end
+    end)
+end
+
+makeToggle("Upgrade stand",      "UpgradeStand")
+makeToggle("Upgrade workers",    "UpgradeWorkers")
+makeToggle("Hire worker",        "HireWorker")
+makeToggle("Buy seeds",          "BuySeeds")
+makeToggle("Buy chicken",        "BuyChicken")
+makeToggle("Buy pen animal",     "BuyPenAnimal")
+makeToggle("Buy hive",           "BuyHive")
+makeToggle("Collect apiary",     "ApiaryCollect")
+makeToggle("Shake orchard",      "OrchardShake")
+makeToggle("Empty basket",       "EmptyBasket")
+makeToggle("Claim quests",       "ClaimQuest")
+makeToggle("Claim daily",        "ClaimDaily")
+makeToggle("Rare hatch",         "RareHatch")
+makeToggle("Unlock crop",        "UnlockCrop")
+makeToggle("Fish cast",          "FishCast")
+makeToggle("Fish reel",          "FishReel")
+makeToggle("Auto zone cycle",    "AutoZoneCycle")
+makeToggle("Collect eggs",       "AutoCollectEggs")
+makeToggle("Claim rewards",      "AutoClaimRewards")
+makeToggle("Harvest crops",      "AutoHarvestCrops")
+makeToggle("Sell / basket",      "AutoSellStand")
+makeToggle("FIRE ALL PROMPTS",   "AutoFireAllPrompts")
+makeToggle("Walk pads to buy",   "AutoWalkPads")
+makeToggle("Walk to eggs",       "AutoCollectEggsWalk")
+makeToggle("Milk pen animals",   "PenMilk")
+makeToggle("Dig pig pens",       "PenDig")
+makeToggle("Harvest fields",     "AutoHarvestFields")
+makeToggle("Sell crops",         "AutoSellCrops")
+makeToggle("Auto-select seed",   "AutoSelectSeed")
+
+-- Seed picker: cycle button
+do
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -8, 0, 36)
+    row.BackgroundColor3 = Color3.fromRGB(21, 21, 27)
+    row.BorderSizePixel = 0
+    row.Parent = scroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Position = UDim2.new(0, 10, 0, 0)
+    lbl.Size = UDim2.new(0.5, 0, 1, 0)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextColor3 = Color3.fromRGB(220, 220, 230)
+    lbl.Text = "Seed:"
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 110, 0, 24)
+    btn.Position = UDim2.new(1, -120, 0.5, -12)
+    btn.BackgroundColor3 = Color3.fromRGB(167, 139, 250)
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.TextColor3 = Color3.fromRGB(13, 13, 17)
+    btn.Text = S.SelectedSeed
+    btn.Parent = row
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    btn.MouseButton1Click:Connect(function()
+        local idx = 1
+        for i, s in ipairs(SEED_LIST) do if s == S.SelectedSeed then idx = i; break end end
+        idx = (idx % #SEED_LIST) + 1
+        S.SelectedSeed = SEED_LIST[idx]
+        btn.Text = S.SelectedSeed
+    end)
+end
+
+-- Hotkeys
+UserInputService.InputBegan:Connect(function(i, p)
+    if p then return end
+    if i.KeyCode == Enum.KeyCode.RightShift then main.Visible = not main.Visible end
+    if i.KeyCode == Enum.KeyCode.Delete then
+        S.Unloaded = true
+        pcall(function() gui:Destroy() end)
+        print("[RAF] unloaded")
+    end
+end)
+
+print("[RAF] loaded. RightShift=menu, Delete=unload.")
