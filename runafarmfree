@@ -770,10 +770,7 @@ task.spawn(function()
                         local ok, piv = pcall(function() return field:GetPivot() end)
                         local ok2, cf, sz = pcall(function() return field:GetBoundingBox() end)
                         if ok and piv then
-                            -- Plant BEFORE walking so any empty rows get seeded
-                            -- while we're about to arrive. Fires selectSeed twice
-                            -- for reliability.
-                            plantField(field)
+                            -- Plant BEFORE walking.
                             plantField(field)
                             local hx = (ok2 and sz) and sz.X * 0.5 or 15
                             local hz = (ok2 and sz) and sz.Z * 0.5 or 15
@@ -804,7 +801,6 @@ task.spawn(function()
                                 task.wait(0.15)
                             end
                             -- Plant AFTER harvesting so empty rows get re-seeded.
-                            plantField(field)
                             plantField(field)
                         end
                     end
